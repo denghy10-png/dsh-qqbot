@@ -32,21 +32,29 @@ function createSender(sent: SentMessage[]) {
 const sessionKey = (scope: ChatScope, peerId: string): string => `qqbot:app:${scope}:${peerId}`;
 
 /** 默认开放模式（不校验）；allowlist 模式用 makeConfig('allowlist', [...]) */
-function makeConfig(c2cMode: 'open' | 'allowlist' | 'disabled' = 'open', c2cAllow: string[] = []): ApprovalChannelConfigLike {
-  return { access: { c2cMode, c2cAllow } };
+function makeConfig(
+  c2cMode: 'open' | 'allowlist' | 'disabled' = 'open',
+  c2cAllow: string[] = [],
+  groups?: Record<string, { memberGate?: boolean; users?: Record<string, unknown> }>,
+): ApprovalChannelConfigLike {
+  return { access: { c2cMode, c2cAllow, ...(groups !== undefined ? { groups } : {}) } };
 }
 
 function makeRecord(key: string, scope: ChatScope = 'c2c'): ApprovalSessionRecordLike {
-  return { sessionKey: key, scope, replyTarget: { scope, targetId: 'x', msgId: 'm' } };
+  // 夹具代表「本轮由 QQ 发起」（beginTurn 在 turn/start 时写 echoToQQ=true）；
+  // 桌面回合的记录是 false，审批应走 nextFn（见下面「出口跟入口」的用例）。
+  return { sessionKey: key, scope, replyTarget: { scope, targetId: 'x', msgId: 'm' }, echoToQQ: true };
 }
 
 function createManager(opts?: {
   findBySessionId?: (id: string) => ApprovalSessionRecordLike | undefined;
   getSessionRecord?: (scope: ChatScope, peerId: string) => ApprovalSessionRecordLike | undefined;
+  turnEchoOf?: (id: string) => boolean | undefined;
 }) {
   return {
     findBySessionId: opts?.findBySessionId ?? (() => undefined),
     getSessionRecord: opts?.getSessionRecord ?? ((scope: ChatScope, peerId: string) => makeRecord(sessionKey(scope, peerId), scope)),
+    ...(opts?.turnEchoOf !== undefined ? { turnEchoOf: opts.turnEchoOf } : {}),
   };
 }
 
@@ -121,20 +129,26 @@ function installAndCapture(ch: ApprovalChannel, sent: SentMessage[]): {
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 describe('buildApprovalKeyboard', () => {
-  it('builds two mutually-exclusive buttons with type-tagged data', () => {
+  it('builds two buttons with type-tagged data', () => {
     const kb = buildApprovalKeyboard();
     const buttons = kb.content.rows[0]?.buttons ?? [];
     expect(buttons).toHaveLength(2);
 
     const allow = buttons[0]!;
-    expect(allow.group_id).toBe('approval');
     expect(allow.action.type).toBe(1);
     expect(allow.action.click_limit).toBe(1);
     expect(JSON.parse(allow.action.data)).toEqual({ t: 'approval', d: 'allow' });
 
     const deny = buttons[1]!;
-    expect(deny.group_id).toBe('approval');
     expect(JSON.parse(deny.action.data)).toEqual({ t: 'approval', d: 'deny' });
+  });
+
+  // 回归（2026-11-29 实测）：c2c `/v2/users/{openid}/messages` 会整张键盘拒绝
+  // 「请求参数 rows.buttons.group_id 无效」，卡片连带按钮全发不出去 → 一律不带 group_id
+  it('never sets group_id（平台不认这个字段，会把整张键盘打回）', () => {
+    const buttons = buildApprovalKeyboard('nonce-1').content.rows[0]?.buttons ?? [];
+    expect(buttons.length).toBeGreaterThan(0);
+    for (const b of buttons) expect(b.group_id).toBeUndefined();
   });
 });
 
@@ -149,6 +163,41 @@ describe('buildApprovalText', () => {
 });
 
 describe('ApprovalChannel.install', () => {
+  it('桌面回合（echoToQQ=false）不弹 QQ，走 next（出口跟入口，2026-11-30）', async () => {
+    const sent: SentMessage[] = [];
+    const desk = { ...makeRecord(sessionKey('c2c', 'peer-desk')), echoToQQ: false };
+    const ch = new ApprovalChannel(
+      createManager({ findBySessionId: (id) => (id === 'sess-desk' ? desk : undefined) }),
+      createSender(sent),
+      makeConfig(),
+      createLogger(),
+    );
+    const { handler } = installAndCapture(ch, sent);
+    const out = await handler(makeRequest({ id: 'sess-desk' }), () => Promise.resolve('unavailable' as ApprovalOutcome));
+    expect(out).toBe('unavailable');
+    expect(sent).toHaveLength(0);
+  });
+
+  it('无记录但归属表说是 QQ 回合 → 仍弹 QQ（记录被回收也不丢审批）', async () => {
+    const sent: SentMessage[] = [];
+    const rec = makeRecord(sessionKey('c2c', 'peer-qq2'));
+    const ch = new ApprovalChannel(
+      createManager({
+        findBySessionId: (id) => (id === 'sess-qq2' ? rec : undefined),
+        turnEchoOf: () => true,
+      }),
+      createSender(sent),
+      makeConfig(),
+      createLogger(),
+    );
+    const { handler } = installAndCapture(ch, sent);
+    const p = handler(makeRequest({ id: 'sess-qq2' }), () => Promise.resolve('unavailable' as ApprovalOutcome));
+    await sleep(20);
+    expect(sent).toHaveLength(1);
+    expect(ch.handleInteraction(makeEvent(buttonDataOf(sent, 'allow'), { user: 'peer-qq2' }))).toBe(true);
+    await expect(p).resolves.toBe('allowed-once');
+  });
+
   it('routes QQ sessions to park and delegates others to next', async () => {
     const sent: SentMessage[] = [];
     const ch = new ApprovalChannel(
@@ -206,7 +255,42 @@ describe('ApprovalChannel.install', () => {
     expect(options).toEqual({ global: true, prepend: true });
   });
 
-  it('allowlist 模式：非授权成员点击群审批按钮无效，授权成员放行（#83）', async () => {
+  it('群内点击按「该群内的登记」判，不拿 C2C 名单比对（#83 / 命名空间）', async () => {
+    const sent: SentMessage[] = [];
+    const ch = new ApprovalChannel(
+      createManager({
+        findBySessionId: (id) => (id === 'sess-qq' ? makeRecord(sessionKey('group', 'group-1'), 'group') : undefined),
+      }),
+      createSender(sent),
+      // 群 group-1 已声明并开着成员门控：member-1 已登记
+      makeConfig('allowlist', ['owner-1'], {
+        'group-1': { users: { 'member-1': { role: 'admin' } } },
+      }),
+      createLogger(),
+    );
+    const { handler } = installAndCapture(ch, sent);
+
+    const p = handler(makeRequest({ id: 'sess-qq' }), () => Promise.resolve('unavailable' as ApprovalOutcome));
+    await sleep(20);
+    expect(sent).toHaveLength(1);
+
+    // 群互动事件点击者字段为 group_member_openid（user_openid 不填）
+    // ① 群内未登记的成员点击 → 拒绝，审批保持挂起
+    const stranger = ch.handleInteraction(makeEvent(buttonDataOf(sent, 'allow'), { group: 'group-1', member: 'stranger-9' }));
+    expect(stranger).toBe(false);
+
+    // ② C2C 白名单里的号**不等于**群内登记：拿 C2C 名单去比群内 member_openid 是错的，
+    //    这条正是修复前的 bug（allowlist 模式下群审批全部点不动、卡到 30 分钟超时）
+    const c2cOwnerInGroup = ch.handleInteraction(makeEvent(buttonDataOf(sent, 'allow'), { group: 'group-1', member: 'owner-1' }));
+    expect(c2cOwnerInGroup).toBe(false);
+
+    // ③ 该群已登记的成员点击 → 放行
+    const member = ch.handleInteraction(makeEvent(buttonDataOf(sent, 'allow'), { group: 'group-1', member: 'member-1' }));
+    expect(member).toBe(true);
+    await expect(p).resolves.toBe('allowed-once');
+  });
+
+  it('群未声明 / 未开门控时群内点击不按 C2C 名单拒（交 gateway authorizeInteraction 兜底）', async () => {
     const sent: SentMessage[] = [];
     const ch = new ApprovalChannel(
       createManager({
@@ -220,16 +304,9 @@ describe('ApprovalChannel.install', () => {
 
     const p = handler(makeRequest({ id: 'sess-qq' }), () => Promise.resolve('unavailable' as ApprovalOutcome));
     await sleep(20);
-    expect(sent).toHaveLength(1);
 
-    // 群互动事件点击者字段为 group_member_openid（user_openid 不填）：
-    // 非授权成员点击 → 拒绝（审批保持挂起）
-    const stranger = ch.handleInteraction(makeEvent(buttonDataOf(sent, 'allow'), { group: 'group-1', member: 'stranger-9' }));
-    expect(stranger).toBe(false);
-
-    // 授权成员（群成员标识在名单内）点击 → 放行
-    const owner = ch.handleInteraction(makeEvent(buttonDataOf(sent, 'allow'), { group: 'group-1', member: 'owner-1' }));
-    expect(owner).toBe(true);
+    const clicked = ch.handleInteraction(makeEvent(buttonDataOf(sent, 'allow'), { group: 'group-1', member: 'anyone-7' }));
+    expect(clicked).toBe(true);
     await expect(p).resolves.toBe('allowed-once');
   });
 

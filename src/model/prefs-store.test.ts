@@ -117,3 +117,24 @@ describe('PrefsStore 并发安全（E3）', () => {
     expect(readdirSync(dir).filter((f) => f.includes('.corrupted.'))).toHaveLength(1);
   });
 });
+
+describe('PrefsStore.findSessionKeyBySessionId（会话回收后反查绑定）', () => {
+  it('能从 sessionId 反查 sessionKey，并跟随 fork 后的更新', () => {
+    const a = store();
+    a.setSessionId('qqbot:app:c2c:PEER', 'session-1');
+    a.setSessionId('qqbot:app:group:G1', 'session-2');
+    expect(a.findSessionKeyBySessionId('session-1')).toBe('qqbot:app:c2c:PEER');
+    expect(a.findSessionKeyBySessionId('session-2')).toBe('qqbot:app:group:G1');
+
+    // fork / 换会话后旧 id 不再反查得到，新 id 命中同一个 key
+    a.setSessionId('qqbot:app:c2c:PEER', 'session-3');
+    expect(a.findSessionKeyBySessionId('session-3')).toBe('qqbot:app:c2c:PEER');
+    expect(a.findSessionKeyBySessionId('session-1')).toBeUndefined();
+  });
+
+  it('空串与未命中返回 undefined', () => {
+    const a = store();
+    expect(a.findSessionKeyBySessionId('')).toBeUndefined();
+    expect(a.findSessionKeyBySessionId('never-bound')).toBeUndefined();
+  });
+});

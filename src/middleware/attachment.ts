@@ -11,7 +11,13 @@ import type { Logger, QuotedAttachment, RawAttachment } from '../types.ts';
 
 export function attachmentProcessor(config: ImQQBotConfig, logger: Logger) {
   return async (ctx: MiddlewareContext, next: () => Promise<void>): Promise<void> => {
-    const msg = ctx.message as { attachments?: RawAttachment[] };
+    const msg = ctx.message as { attachments?: RawAttachment[]; qqbotPairing?: unknown };
+
+    // 回执消息不建会话、不调模型，附件也没有消费方 —— 直接跳过下载
+    if (msg.qqbotPairing) {
+      await next();
+      return;
+    }
 
     try {
       // 当前消息附件

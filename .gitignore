@@ -6,6 +6,14 @@ docs/
 *.tsbuildinfo
 cordis.dev.yml
 
+# 群会话工作区（每个群一个子目录，内容是对话产物，不入库）
+workspace/
+
 # lib/ 构建产物入库（GitHub 安装开箱即用），但排除类型与 sourcemap
 lib/**/*.d.ts
 lib/**/*.map
+
+tmp/
+
+
+__pycache__/

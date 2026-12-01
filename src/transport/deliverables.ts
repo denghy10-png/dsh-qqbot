@@ -24,23 +24,32 @@ export class DeliverablesDeliverer implements DeliverablesDelivererLike {
   private readonly mediaBot: MediaSenderLike;
   private readonly config: ImQQBotConfig;
   private readonly logger: Logger;
+  /**
+   * 会话目录解析器（可选）：会话可能是 /attach 接管来的、落在任意项目目录下，
+   * 只按插件 workspace 判白名单会把交付物全判成「路径不在允许范围」。
+   */
+  private readonly sessionCwd: ((record: SessionRecord) => Promise<string | undefined>) | undefined;
 
   public constructor(
     sender: QQBotSender,
     mediaBot: MediaSenderLike,
     config: ImQQBotConfig,
     logger: Logger,
+    sessionCwd?: (record: SessionRecord) => Promise<string | undefined>,
   ) {
     this.sender = sender;
     this.mediaBot = mediaBot;
     this.config = config;
     this.logger = logger;
+    this.sessionCwd = sessionCwd;
   }
 
   /** 轮末投递一批声明文件：逐个发送，未送达的聚合为一条文字提示 */
   public async deliver(record: SessionRecord, files: PresentedFileRef[]): Promise<void> {
     const limit = Math.max(1, this.config.sendFile?.maxFiles ?? 4);
     const cwd = resolveAgentCwd(this.config.cwd);
+    const sessionCwd = await this.sessionCwd?.(record).catch(() => undefined);
+    const roots = sessionCwd && resolve(sessionCwd) !== cwd ? [cwd, sessionCwd] : [cwd];
     const missed: string[] = [];
     let sent = 0;
 
@@ -52,7 +61,7 @@ export class DeliverablesDeliverer implements DeliverablesDelivererLike {
         missed.push(`${display}（超出单轮投递上限，未发送）`);
         continue;
       }
-      if (!isPathAllowed(absPath, this.config.sendFile, cwd)) {
+      if (!isPathAllowed(absPath, this.config.sendFile, roots)) {
         missed.push(`${display}（路径不在允许范围）`);
         continue;
       }

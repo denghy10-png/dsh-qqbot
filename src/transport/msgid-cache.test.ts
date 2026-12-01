@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { cacheMsgId, cacheEventId, getCachedReplyIds } from './msgid-cache.ts';
+import { cacheMsgId, cacheEventId, forgetCachedReplyId, getCachedReplyIds } from './msgid-cache.ts';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -51,5 +51,20 @@ describe('msgid-cache', () => {
     cacheMsgId('group', 'g-cache-1', 'mg1');
     vi.advanceTimersByTime(5 * 60 * 1000 + 1);
     expect(getCachedReplyIds('group', 'g-cache-1')).toEqual([]);
+  });
+
+  it('forgetCachedReplyId 剔除被平台判废的 id，其余候选保留', () => {
+    cacheMsgId('c2c', 'u-forget-1', 'dead');
+    cacheMsgId('c2c', 'u-forget-1', 'alive');
+    forgetCachedReplyId('c2c', 'u-forget-1', 'dead');
+    expect(getCachedReplyIds('c2c', 'u-forget-1')).toEqual([{ kind: 'msg', id: 'alive' }]);
+    // 全删光后整条记录消失
+    forgetCachedReplyId('c2c', 'u-forget-1', 'alive');
+    expect(getCachedReplyIds('c2c', 'u-forget-1')).toEqual([]);
+  });
+
+  it('forgetCachedReplyId 对未知目标 / 空 id 是 no-op', () => {
+    expect(() => { forgetCachedReplyId('c2c', 'u-forget-2', undefined); }).not.toThrow();
+    expect(() => { forgetCachedReplyId('c2c', 'u-forget-2', 'x'); }).not.toThrow();
   });
 });

@@ -30,7 +30,12 @@ export function buildApprovalText(request: ApprovalRequest, command?: string): s
  * 构建审批键盘：两按钮（允许一次 / 拒绝），button_data 携带本审批的 nonce。
  *
  * dsh 审批协议 outcome 是闭合集合（allowed-once/rejected/cancelled/unavailable），
- * 无 allow-always，因此只提供两个按钮；`group_id` 相同实现单选互斥变灰。
+ * 无 allow-always，因此只提供两个按钮。
+ *
+ * ⚠️ **不要加 `group_id`**（2026-11-29 实测）：c2c 的 `/v2/users/{openid}/messages`
+ * 接口直接拒绝整张键盘——`请求参数 rows.buttons.group_id 无效`，卡片连带按钮一起
+ * 发不出去，只能降级纯文本。互斥/去重靠 `click_limit: 1` + nonce 校验即可，
+ * 平台侧不需要分组。
  * nonce 与 pending 匹配，旧卡片/其它会话卡片点击不 settle（#94-3）。
  */
 export function buildApprovalKeyboard(nonce: string): InlineKeyboard {
@@ -43,7 +48,6 @@ export function buildApprovalKeyboard(nonce: string): InlineKeyboard {
       click_limit: 1,
       data: encodeButtonData({ t: 'approval', d: 'allow', n: nonce }),
     },
-    group_id: 'approval',
   };
   const deny = {
     id: 'approval-deny',
@@ -54,7 +58,6 @@ export function buildApprovalKeyboard(nonce: string): InlineKeyboard {
       click_limit: 1,
       data: encodeButtonData({ t: 'approval', d: 'deny', n: nonce }),
     },
-    group_id: 'approval',
   };
   return { content: { rows: [{ buttons: [allow, deny] }] } };
 }

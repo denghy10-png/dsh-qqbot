@@ -28,6 +28,10 @@ export function resolveReplyTarget(
   limiter: ReplyLimiter,
   allowEvent: boolean,
 ): ReplyTarget {
+  // 显式要求主动推送：不再从缓存挑候选（重试「被动额度耗尽」时用）
+  if (target.proactive === true) {
+    return { scope: target.scope, targetId: target.targetId, proactive: true };
+  }
   const cached = getCachedReplyIds(target.scope, target.targetId);
   const explicitMsgId = target.msgId;
   const candidates: CachedReplyId[] = [];
@@ -65,14 +69,21 @@ export function sendResolvedMarkdown(
   content: string,
   opts?: { keyboard?: InlineKeyboard },
 ): Promise<unknown> {
-  if (target.eventId) {
+  // proactive 是本地路由标记，不往 SDK 传（避免未知字段被打回）
+  const wire: ReplyTarget = {
+    scope: target.scope,
+    targetId: target.targetId,
+    ...(target.msgId !== undefined ? { msgId: target.msgId } : {}),
+    ...(target.eventId !== undefined ? { eventId: target.eventId } : {}),
+  };
+  if (wire.eventId) {
     return bot.send({
-      target: { scope: target.scope, targetId: target.targetId, msgId: undefined },
+      target: { scope: wire.scope, targetId: wire.targetId, msgId: undefined },
       msgType: MsgType.MARKDOWN,
       markdown: { content },
       keyboard: opts?.keyboard,
-      extra: { event_id: target.eventId },
+      extra: { event_id: wire.eventId },
     });
   }
-  return bot.sendMarkdown(target, content, opts);
+  return bot.sendMarkdown(wire, content, opts);
 }

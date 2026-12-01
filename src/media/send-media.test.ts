@@ -37,6 +37,15 @@ describe('isWithinRoot / isPathAllowed（#94-4：符号链接绕过防护）', (
     expect(isWithinRoot(file, a)).toBe(false);
   });
 
+  it('cwd 传数组：命中任一目录即放行（/attach 接管到别的项目后仍能发文件）', () => {
+    const workspace = tempDir();
+    const project = tempDir();
+    const file = join(project, 'report.md');
+    writeFileSync(file, 'x');
+    expect(isPathAllowed(file, config(true), [workspace])).toBe(false);
+    expect(isPathAllowed(file, config(true), [workspace, project])).toBe(true);
+  });
+
   it('root 内的符号链接指向 root 外 → 拒绝（父目录链接绕过）', () => {
     const root = tempDir();
     const outside = tempDir();

@@ -145,14 +145,14 @@ describe('bind-routes', () => {
   it('HEAD state：允许', async () => {
     const { routes } = createHarness();
     const res = fakeRes();
-    await invoke(routes.get(BIND_STATE_PATH), fakeReq('HEAD', { host: 'x' }), res);
+    await invoke(routes.get(BIND_STATE_PATH), fakeReq('HEAD', { host: '127.0.0.1:3080' }), res);
     expect(res.statusCode).toBe(200);
   });
 
   it('POST state：405', async () => {
     const { routes } = createHarness();
     const res = fakeRes();
-    await invoke(routes.get(BIND_STATE_PATH), fakeReq('POST', { host: 'x' }), res);
+    await invoke(routes.get(BIND_STATE_PATH), fakeReq('POST', { host: '127.0.0.1:3080' }), res);
     expect(res.statusCode).toBe(405);
   });
 
@@ -170,7 +170,7 @@ describe('bind-routes', () => {
   it('GET refresh：405', async () => {
     const { routes } = createHarness();
     const res = fakeRes();
-    await invoke(routes.get(BIND_REFRESH_PATH), fakeReq('GET', { host: 'x' }), res);
+    await invoke(routes.get(BIND_REFRESH_PATH), fakeReq('GET', { host: '127.0.0.1:3080' }), res);
     expect(res.statusCode).toBe(405);
   });
 
@@ -223,7 +223,7 @@ describe('bind-routes', () => {
   it('GET manual：405', async () => {
     const { routes } = createHarness();
     const res = fakeRes();
-    await invoke(routes.get(BIND_MANUAL_PATH), fakeReq('GET', { host: 'x' }), res);
+    await invoke(routes.get(BIND_MANUAL_PATH), fakeReq('GET', { host: '127.0.0.1:3080' }), res);
     expect(res.statusCode).toBe(405);
   });
 
@@ -249,7 +249,7 @@ describe('bind-routes', () => {
   it('GET unbind：405', async () => {
     const { routes } = createHarness();
     const res = fakeRes();
-    await invoke(routes.get(BIND_UNBIND_PATH), fakeReq('GET', { host: 'x' }), res);
+    await invoke(routes.get(BIND_UNBIND_PATH), fakeReq('GET', { host: '127.0.0.1:3080' }), res);
     expect(res.statusCode).toBe(405);
   });
 
@@ -432,5 +432,41 @@ describe('bind-routes', () => {
     const resNone = fakeRes();
     await invoke(routes.get(BIND_STATE_PATH), fakeReq('GET', { host: '127.0.0.1:3080' }), resNone);
     expect(resNone.statusCode).toBe(200);
+  });
+
+  it('DNS rebinding：域名 Host 一律 403（即使 Origin 与 Host 同源、甚至不带 Origin）', async () => {
+    const { routes } = createHarness();
+
+    // 重绑定后浏览器视作同源，可能直接不发 Origin——只靠 Origin 校验挡不住
+    const resNoOrigin = fakeRes();
+    await invoke(routes.get(BIND_STATE_PATH), fakeReq('GET', { host: 'evil.example.com:3080' }), resNoOrigin);
+    expect(resNoOrigin.statusCode).toBe(403);
+
+    // Origin 与 Host 一致（都指向攻击者域名）也必须拒绝
+    const resSameOrigin = fakeRes();
+    await invoke(
+      routes.get(BIND_STATE_PATH),
+      fakeReq('GET', { host: 'evil.example.com:3080', origin: 'http://evil.example.com:3080' }),
+      resSameOrigin,
+    );
+    expect(resSameOrigin.statusCode).toBe(403);
+
+    // 凭据写入面同样挡住
+    const resManual = fakeRes();
+    await invoke(
+      routes.get(BIND_MANUAL_PATH),
+      fakeReq('POST', { host: 'evil.example.com:3080' }, '{"appId":"a","appSecret":"b"}'),
+      resManual,
+    );
+    expect(resManual.statusCode).toBe(403);
+  });
+
+  it('回环名与 IP 字面量 Host 放行（含局域网 IP 与 IPv6）', async () => {
+    const { routes } = createHarness();
+    for (const host of ['127.0.0.1:3080', 'localhost:3080', '192.168.1.5:3080', '[::1]:3080']) {
+      const res = fakeRes();
+      await invoke(routes.get(BIND_STATE_PATH), fakeReq('GET', { host }), res);
+      expect(res.statusCode, `host=${host} 应放行`).toBe(200);
+    }
   });
 });

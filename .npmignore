@@ -8,3 +8,7 @@ docs/
 .dsh-sessions/
 *.tsbuildinfo
 node_modules/
+# 本地临时脚本与调试产物（.gitignore 已挡，但 npm 打包走 .npmignore，必须单独列）
+tmp/
+workspace/
+*.log

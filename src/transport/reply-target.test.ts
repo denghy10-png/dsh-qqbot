@@ -69,6 +69,16 @@ describe('resolveReplyTarget', () => {
     expect(result.eventId).toBe('INTERACTION_CREATE:evt-2');
     expect(result.msgId).toBeUndefined();
   });
+
+  it('proactive:true 时不从缓存挑候选（被动额度耗尽后的重试用）', () => {
+    const limiter = new ReplyLimiter({ limit: 4 });
+    cacheMsgId('c2c', 'peer-30', 'cached-live');
+    const result = resolveReplyTarget({ scope: 'c2c', targetId: 'peer-30', proactive: true }, limiter, true);
+    // 缓存里明明有可用 id，也必须留空走主动推送，否则又会撞上同一条死 id
+    expect(result.msgId).toBeUndefined();
+    expect(result.eventId).toBeUndefined();
+    expect(result.proactive).toBe(true);
+  });
 });
 
 describe('sendResolvedMarkdown', () => {
@@ -94,5 +104,14 @@ describe('sendResolvedMarkdown', () => {
     await sendResolvedMarkdown(bot, target, 'hello');
     expect(bot.sendMarkdown).toHaveBeenCalledWith(target, 'hello', undefined);
     expect(bot.send).not.toHaveBeenCalled();
+  });
+
+  it('proactive 标记不外传给 SDK', async () => {
+    const bot = {
+      send: vi.fn(async () => ({})),
+      sendMarkdown: vi.fn(async () => ({})),
+    } as unknown as QQBot;
+    await sendResolvedMarkdown(bot, { scope: 'c2c', targetId: 'p', proactive: true }, 'hello');
+    expect(bot.sendMarkdown).toHaveBeenCalledWith({ scope: 'c2c', targetId: 'p' }, 'hello', undefined);
   });
 });

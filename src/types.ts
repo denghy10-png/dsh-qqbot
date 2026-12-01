@@ -12,6 +12,13 @@ export interface ReplyTarget {
   msgId?: string;
   /** 互动事件 id（带 INTERACTION_CREATE 前缀），填 event_id 字段，与 msgId 互斥 */
   eventId?: string;
+  /**
+   * 强制走主动推送：`resolveReplyTarget` 见到它就不再从 msgId 缓存挑候选。
+   *
+   * 用于「被动回复额度已耗尽」时的重试 —— 只把 msgId 置空是不够的，
+   * 解析层仍会从缓存里挑回那条死 id（2026-11-29 实测踩到）。
+   */
+  proactive?: boolean;
 }
 
 /** SDK 原始消息附件（snake_case 字段，来自 QQ 网关 C2C_MESSAGE_CREATE） */

@@ -11,6 +11,7 @@ import type { Context } from '@deepseek-ai/cordis';
 export interface AdapterLogger {
   info(msg: string): void;
   warn(msg: string): void;
+  debug?(msg: string): void;
 }
 
 export interface HostAdapter {
@@ -32,24 +33,71 @@ export interface HostAdapter {
    * id 的根因。后端真故障时照常抛出。
    */
   sessionExists(sessionId: string): Promise<boolean | undefined>;
+  /**
+   * 列出持久化层可见的全部会话（/attach 的列表来源）。
+   *
+   * 宿主 `list()` 的快照语义对本用途很关键：它把「本进程刚创建、尚未落盘」的
+   * 会话也算进来，所以刚建的会话不会在列表里短暂消失。
+   * 服务缺失或读取失败返回空数组，不抛。
+   */
+  listSessions(): Promise<readonly SessionSnapshotLike[]>;
+  /**
+   * 将会话挂载到其 cwd 对应的工作区（侧边栏可见性）。
+   *
+   * 全部 fail-soft：workspaceRegistry 未挂载（如 headless profile）→ debug；
+   * create/attach 失败或宿主接口演进（无 attachSession）→ warn，绝不抛出。
+   * `attachSession` 幂等，创建与恢复路径都可安全调用；升级后老会话自动补挂。
+   */
+  attachSessionToWorkspace(sessionId: string, cwd: string): Promise<void>;
   /** 探测结果摘要（启动契约检查用） */
   readonly capabilities: string[];
 }
 
 /** 会话 header 的最小结构（只读插件关心的字段；`agentPreset` 在 header 顶层） */
 export interface SessionHeaderLike {
+  id?: string;
+  /** 会话工作目录：/attach 的项目消歧与权限校验都靠它 */
+  cwd?: string;
+  createdAt?: number;
   agentPreset?: string;
+  isSeeded?: boolean;
+  parentSession?: string;
+  [key: string]: unknown;
 }
+
+/** `sessionPersistence.list()` 的单条快照（只取用到的字段） */
+export interface SessionSnapshotLike {
+  header?: SessionHeaderLike;
+  sizeBytes?: number;
+  /** jsonl 后端给的是 `{ kind: 'jsonl', path }`；mtime 由此 path 现取 */
+  location?: { kind?: string; path?: string };
+}
+
+/** 工作区实体最小契约（对齐 dsh-workspace Workspace） */
+export interface WorkspaceLike {
+  readonly path?: string;
+  attachSession(sessionId: string): Promise<void>;
+}
+
+/** workspaceRegistry 服务最小契约（对齐 dsh-workspace WorkspaceRegistry） */
+export interface WorkspaceRegistryLike {
+  /** 获取目录对应的现有工作区；不存在时创建（幂等；路径须已存在且为目录） */
+  create(path: string, title?: string): Promise<WorkspaceLike>;
+}
+
+/** 插件创建的工作区显示名；仅在该 cwd 尚无工作区时生效（幂等 create 不改既有 title） */
+const WORKSPACE_TITLE = 'QQBot';
 
 /**
  * 持久化服务的最小只读契约。
  *
  * 只用 `stat`：它不读事件日志、不取写所有权，且**会话不存在时返回 `undefined`
- * 而非抛错**，正好是存在性判定需要的语义。不用 `open`（会争写所有权）、不用
- * `list`（全量扫描）。
+ * 而非抛错**，正好是存在性判定需要的语义。不用 `open`（会争写所有权）。
+ * `list` 是可选的：仅 /attach 列表需要，缺了降级为空列表。
  */
 interface SessionPersistenceLike {
   stat(id: string): Promise<{ header?: SessionHeaderLike } | undefined>;
+  list?(options?: { signal?: AbortSignal }): Promise<readonly SessionSnapshotLike[]>;
 }
 
 /**
@@ -61,6 +109,12 @@ interface SessionPersistenceLike {
 function statCapablePersistence(ctx: Context): SessionPersistenceLike | undefined {
   const persistence = safeGet(ctx, 'sessionPersistence') as SessionPersistenceLike | undefined;
   return typeof persistence?.stat === 'function' ? persistence : undefined;
+}
+
+/** 取出可用的 workspaceRegistry；形态不匹配返回 undefined（dsh-workspace 未挂载时无侧边栏） */
+function workspaceRegistry(ctx: Context): WorkspaceRegistryLike | undefined {
+  const registry = safeGet(ctx, 'workspaceRegistry') as WorkspaceRegistryLike | undefined;
+  return typeof registry?.create === 'function' ? registry : undefined;
 }
 
 /** 模块级函数的动态 import 结果缓存（spec 变量路径绕开本地依赖类型检查） */
@@ -89,6 +143,9 @@ export function createHostAdapter(ctx: Context, logger?: AdapterLogger): HostAda
   capabilities.push(statCapablePersistence(ctx)
     ? 'sessionPersistence.stat(可用)'
     : 'sessionPersistence.stat(不可用，会话存在性判定降级)');
+  capabilities.push(workspaceRegistry(ctx)
+    ? 'workspaceRegistry.create(可用)'
+    : 'workspaceRegistry.create(不可用，侧边栏工作区归属降级)');
 
   let resolveFn: ((agent: { ctx: unknown }, name: string) => unknown | undefined) | undefined;
   const presets = safeGet(ctx, 'agentPresets') as
@@ -147,6 +204,44 @@ export function createHostAdapter(ctx: Context, logger?: AdapterLogger): HostAda
       const persistence = statCapablePersistence(ctx);
       if (!persistence) return undefined;
       return (await persistence.stat(sessionId)) !== undefined;
+    },
+
+    async listSessions() {
+      const persistence = statCapablePersistence(ctx);
+      if (!persistence?.list) {
+        logger?.warn('host adapter: sessionPersistence.list 不可用，/attach 列表将为空');
+        return [];
+      }
+      try {
+        return await persistence.list();
+      } catch (err) {
+        logger?.warn(
+          `host adapter: sessionPersistence.list failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return [];
+      }
+    },
+
+    async attachSessionToWorkspace(sessionId, cwd) {
+      const registry = workspaceRegistry(ctx);
+      if (!registry) {
+        // 未挂载 dsh-workspace（如 headless profile）→ 无侧边栏，属预期降级
+        logger?.debug?.(`host adapter: workspaceRegistry 未挂载，跳过会话 ${sessionId} 的工作区归属`);
+        return;
+      }
+      try {
+        const workspace = await registry.create(cwd, WORKSPACE_TITLE);
+        if (!workspace || typeof workspace.attachSession !== 'function') {
+          // 宿主接口演进：返回对象不含 attachSession → warn 避免静默失效
+          logger?.warn?.(`host adapter: workspaceRegistry.create 返回了无 attachSession 的对象，跳过会话 ${sessionId}`);
+          return;
+        }
+        await workspace.attachSession(sessionId);
+        logger?.debug?.(`host adapter: attached session ${sessionId} to workspace ${workspace.path ?? cwd}`);
+      } catch (err) {
+        // 仅影响侧边栏展示，绝不打断消息处理；但属异常（cwd 不匹配/目录缺失等），warn 留痕
+        logger?.warn?.(`host adapter: workspace attach failed for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
     },
 
     async buildForkSeed(events, boundary) {

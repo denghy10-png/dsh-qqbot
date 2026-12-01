@@ -185,20 +185,61 @@ export function registerBindRoutes(
 }
 
 /**
- * 请求来源校验（最小 CSRF 防护）。
+ * 请求来源校验（CSRF + DNS rebinding 防护）。
  *
- * 带 Origin 的请求必须与 Host 同源；同源 fetch 与 Desktop IPC 桥
- * （后者会删除 origin 头）均放行。本路由数据不敏感且动作无害，
- * 该级别的防护足够。
+ * 两层，缺一不可：
+ *
+ * 1. 带 Origin 的请求，其 Origin 的 `host:port` 必须与 Host 逐字一致（只比
+ *    host:port，**不比协议**：绑定页跑在 http 下，比协议只会误伤反向代理）。
+ *    这一层挡普通跨站请求（`fetch` 到本机端口时 Origin 是外部页面，与 Host 不等）。
+ * 2. Host 必须是**回环名或 IP 字面量**，域名一律拒绝。这一层挡 DNS rebinding：
+ *    攻击者让 `evil.com` 先解析到自己的服务器、页面加载后再把 TTL 改成解析到
+ *    127.0.0.1，此时页面对 `http://evil.com:<port>` 的请求是**同源**的，浏览器
+ *    甚至不发 Origin（第 1 层因此失效），但 Host 头仍是 `evil.com:<port>`。
+ *    域名必然来自 DNS，而 IP 字面量与回环名不经过 DNS，所以这条判据能整体
+ *    堵住重绑定。
+ *
+ * 不带 Host 头的请求（Desktop 进程内 IPC 桥的合成请求）放行：那不是浏览器，
+ * 也不可能是 rebinding 的落点。
+ *
+ * 注：本路由并非「数据不敏感且动作无害」——手动提交与配置编辑都会把凭据写进
+ * profile patch，所以按敏感面处理。
  */
 function trusted(req: IncomingMessage): boolean {
+  const host = req.headers.host;
+  if (host === undefined) return req.headers.origin === undefined;
+  if (!trustedHost(host)) return false;
+
   const origin = req.headers.origin;
   if (origin === undefined) return true;
   try {
-    return new URL(origin).host === req.headers.host;
+    return new URL(origin).host === host;
   } catch {
     return false;
   }
+}
+
+/**
+ * Host 头是否可信：回环名或 IP 字面量（可带端口）。
+ *
+ * 只认 `localhost`、IPv4 字面量、IPv6 字面量。这些都不经过 DNS，所以解析结果
+ * 不会被攻击者改写；而任何域名都可能是被重绑定的那一个，一律拒绝。
+ * 局域网 IP（如 `192.168.1.5:61661`）属于字面量，照常放行。
+ */
+function trustedHost(host: string): boolean {
+  let hostname: string;
+  try {
+    // 借 URL 解析去掉端口，并统一 IPv6 字面量的方括号与大小写形态
+    hostname = new URL(`http://${host}`).hostname;
+  } catch {
+    return false;
+  }
+  const bare = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+  if (bare.length === 0) return false;
+  if (bare === 'localhost') return true;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(bare)) return true;
+  if (bare.includes(':')) return /^[0-9a-fA-F:.]+$/.test(bare);
+  return false;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {

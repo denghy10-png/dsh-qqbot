@@ -16,18 +16,30 @@ import type { DshAgent, DshAgentHandle, DshAgentRegistry } from './types.ts';
 
 const env = vi.hoisted(() => ({ home: '' }));
 
-vi.mock('../shared/dirs.ts', () => ({
-  get PLUGIN_HOME() { return env.home; },
-  resolveAgentCwd: (cwd: string | undefined) => cwd || `${env.home}/workspace`,
-}));
+vi.mock('../shared/dirs.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/dirs.ts')>();
+  return {
+    ...actual,
+    get PLUGIN_HOME() { return env.home; },
+    resolveAgentCwd: (cwd: string | undefined) => cwd || `${env.home}/workspace`,
+    // 群工作区根改指临时目录，别往真实仓库里建目录；目录名仍用真实实现
+    resolveGroupWorkspaceRoot: (root?: string) => root || `${env.home}/workspace-groups`,
+    // groupWorkspaceDir 内部调用的是模块内私有绑定，只 mock 上面那个拦不住它，
+    // 会照真实 PLUGIN_ROOT 在仓库里 mkdir，故这里整条替换（目录名仍走真实实现）
+    groupWorkspaceDir: (root: string | undefined, groupOpenid: string, label?: string) =>
+      join(root || `${env.home}/workspace-groups`, actual.groupWorkspaceDirName(groupOpenid, label)),
+  };
+});
 
-const { SessionManager } = await import('./session-manager.ts');
+const { SessionManager, AttachRequiredError } = await import('./session-manager.ts');
 const { PrefsStore } = await import('../model/prefs-store.ts');
 const { legacyDerivedSessionId } = await import('./session-id.ts');
 
 const APP_ID = 'app1';
 const PEER = 'user1';
+const GID = 'ABCD0000000000000000000000000000';
 const KEY = `qqbot:${APP_ID}:c2c:${PEER}`;
+const GROUP_KEY = `qqbot:${APP_ID}:group:${GID}`;
 const LEGACY_ID = legacyDerivedSessionId(KEY);
 const MINTED = /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const REPLY: ReplyTarget = { scope: 'c2c', targetId: PEER, msgId: 'm1' };
@@ -172,7 +184,8 @@ describe('getOrCreate — 对照组（迁移主路径行为正确）', () => {
   it('全新用户：legacy 不存在 → 铸造 session- 前缀 id 创建并落盘', async () => {
     const { registry } = createRegistry(async ({ resumeSessionId }) => { throw notFound(resumeSessionId); });
 
-    const record = await createManager(registry).getOrCreate('c2c', PEER, PEER, REPLY);
+    // allowCreate：首次私聊默认要先去 /attach 挑会话，这里显式放开以测「创建」路径本身
+    const record = await createManager(registry).getOrCreate('c2c', PEER, PEER, REPLY, { allowCreate: true });
 
     expect(registry.resume).toHaveBeenCalledWith(expect.objectContaining({ resumeSessionId: LEGACY_ID }));
     expect(record.sessionId).toMatch(MINTED);
@@ -280,7 +293,7 @@ describe('getOrCreate — E1 resume 失败按会话是否存在分流', () => {
   it('E1-4 确认磁盘无此会话 → 即使 resume 报的是 IO 错误也允许首次创建', async () => {
     const { registry } = createRegistry(async ({ resumeSessionId }) => { throw corrupt(resumeSessionId); });
 
-    const record = await createManager(registry).getOrCreate('c2c', PEER, PEER, REPLY);
+    const record = await createManager(registry).getOrCreate('c2c', PEER, PEER, REPLY, { allowCreate: true });
 
     expect(record.sessionId).toMatch(MINTED);
     expect(createdIds(registry)).toEqual([record.sessionId]);
@@ -290,7 +303,7 @@ describe('getOrCreate — E1 resume 失败按会话是否存在分流', () => {
     const { registry } = createRegistry(async ({ resumeSessionId }) => { throw notFound(resumeSessionId); });
     const logger = createLogger();
 
-    const record = await createManagerWithCtx(registry, emptyCtx(), logger).getOrCreate('c2c', PEER, PEER, REPLY);
+    const record = await createManagerWithCtx(registry, emptyCtx(), logger).getOrCreate('c2c', PEER, PEER, REPLY, { allowCreate: true });
 
     expect(record.sessionId).toMatch(MINTED);
     expect(createdIds(registry)).toEqual([record.sessionId]);
@@ -306,7 +319,7 @@ describe('getOrCreate — E1 resume 失败按会话是否存在分流', () => {
       on: vi.fn(),
     } as unknown as Context;
 
-    const record = await createManagerWithCtx(registry, legacyShape).getOrCreate('c2c', PEER, PEER, REPLY);
+    const record = await createManagerWithCtx(registry, legacyShape).getOrCreate('c2c', PEER, PEER, REPLY, { allowCreate: true });
 
     expect(record.sessionId).toMatch(MINTED);
     expect(createdIds(registry)).toEqual([record.sessionId]);
@@ -319,7 +332,7 @@ describe('getOrCreate — E2 确定性 id 不进入新建路径', () => {
     const { registry } = createRegistry(() => pending.promise);
     const manager = createManager(registry);
 
-    const creating = manager.getOrCreate('c2c', PEER, PEER, REPLY);
+    const creating = manager.getOrCreate('c2c', PEER, PEER, REPLY, { allowCreate: true });
     await vi.waitFor(() => expect(registry.resume).toHaveBeenCalled());
     await manager.remove('c2c', PEER); // /new：同步把 prefs 写为新铸 id
     pending.reject(notFound(LEGACY_ID));
@@ -340,9 +353,11 @@ describe('getOrCreate — E2 确定性 id 不进入新建路径', () => {
     });
     const manager = createManager(registry);
 
-    // /compact 走 slashCommand（在 concurrencyGuard 之前），与普通消息不串行
+    // /compact 走 slashCommand（在 concurrencyGuard 之前），与普通消息不串行。
+    // 由消息侧发起（它带 allowCreate，首次私聊才会真的建会话）；/compact 加入同一次 singleflight。
+    const messaging = manager.getOrCreate('c2c', PEER, PEER, REPLY, { allowCreate: true });
+    await vi.waitFor(() => expect(registry.resume).toHaveBeenCalled());
     const compacting = manager.compact('c2c', PEER, { senderId: PEER, replyTarget: REPLY });
-    const messaging = manager.getOrCreate('c2c', PEER, PEER, REPLY);
     await vi.waitFor(() => expect(resumes).toHaveLength(1));
     for (const d of resumes) d.reject(notFound(LEGACY_ID));
     const [, record] = await Promise.all([compacting, messaging]);
@@ -384,5 +399,345 @@ describe('getOrCreate — E3 连带（prefs 损坏导致映射丢失）', () => 
     expect(registry.resume).toHaveBeenCalledWith(expect.objectContaining({ resumeSessionId: LEGACY_ID }));
     expect(record.sessionId).toBe(LEGACY_ID);
     expect(allLogText(logger)).toMatch(/model-prefs\.json/); // 不再静默
+  });
+});
+
+describe('getOrCreate — E4 首次私聊先接管，不铸孤儿会话', () => {
+  it('未绑定会话的私聊 → 抛 AttachRequiredError，且不创建、不落 prefs', async () => {
+    const { registry } = createRegistry(async ({ resumeSessionId }) => { throw notFound(resumeSessionId); });
+    const manager = createManager(registry);
+
+    const error = await manager.getOrCreate('c2c', PEER, PEER, REPLY).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(AttachRequiredError);
+    expect(error).toMatchObject({ code: 'ATTACH_REQUIRED', scope: 'c2c', peerId: PEER });
+    expect(registry.create).not.toHaveBeenCalled();
+    expect(persistedId()).toBeUndefined();
+  });
+
+  it('群聊不受影响：没有绑定关系时仍自动新建', async () => {
+    const { registry } = createRegistry(async ({ resumeSessionId }) => { throw notFound(resumeSessionId); });
+    const manager = createManager(registry);
+    const groupReply: ReplyTarget = { scope: 'group', targetId: 'g1', msgId: 'm1' };
+
+    const record = await manager.getOrCreate('group', 'g1', PEER, groupReply);
+
+    expect(record.sessionId).toMatch(MINTED);
+    expect(createdIds(registry)).toEqual([record.sessionId]);
+  });
+
+  it('未绑定时 /compact 回报「无活跃会话」，不把 AttachRequiredError 抛给命令层', async () => {
+    const { registry } = createRegistry(async ({ resumeSessionId }) => { throw notFound(resumeSessionId); });
+    const manager = createManager(registry);
+
+    const outcome = await manager.compact('c2c', PEER, { senderId: PEER, replyTarget: REPLY });
+
+    expect(outcome).toEqual({ ok: false, reason: 'no-session' });
+    expect(registry.create).not.toHaveBeenCalled();
+  });
+
+  it('/new 之后新建的会话继承原会话的项目目录（不再落到插件 workspace）', async () => {
+    new PrefsStore().setSessionId(KEY, 'session-current');
+    const { registry } = createRegistry(async ({ resumeSessionId }) => {
+      if (resumeSessionId === 'session-current') return fakeHandle(resumeSessionId);
+      throw notFound(resumeSessionId);
+    });
+    const ctx = {
+      get: (name: string) =>
+        name === 'sessionPersistence'
+          ? { stat: async (id: string) => (id === 'session-current' ? { header: { cwd: 'D:/work/alpha' } } : undefined) }
+          : undefined,
+      on: vi.fn(),
+    } as unknown as Context;
+    const manager = createManagerWithCtx(registry, ctx);
+    const created: Array<Record<string, unknown>> = [];
+    registry.create.mockImplementation(async (options: { sessionId: string; meta?: Record<string, unknown> }) => {
+      created.push(options.meta ?? {});
+      return fakeHandle(options.sessionId);
+    });
+
+    await manager.getOrCreate('c2c', PEER, PEER, REPLY); // 打开已有会话
+    await manager.newSession('c2c', PEER); // /new：只换上下文
+
+    const record = await manager.getOrCreate('c2c', PEER, PEER, REPLY);
+
+    expect(record.sessionId).toMatch(MINTED);
+    expect(created).toHaveLength(1);
+    expect(created[0]?.cwd).toBe('D:/work/alpha'); // 继承项目目录，而不是 env.home/workspace
+  });
+});
+
+describe('群会话工作区（不落 C 盘）', () => {
+  /** 群工作区根指到临时目录，避免测试往真实仓库里建目录 */
+  function createGroupManager(
+    registry: Pick<DshAgentRegistry, 'get' | 'resume' | 'create'>,
+    ctx: Context = absentCtx(),
+    accessGroups: Record<string, unknown> = {},
+  ) {
+    const config = ConfigSchema({
+      appId: APP_ID,
+      appSecret: 'secret',
+      provider: 'p',
+      model: 'm',
+      cwd: join(env.home, 'workspace'),
+      groupWorkspaceRoot: join(env.home, 'groups'),
+      access: { groups: accessGroups },
+      sessionIdleTimeout: 0,
+    } as ImQQBotConfig);
+    const manager = new SessionManager(ctx, registry as DshAgentRegistry, config, createLogger());
+    managers.push(manager);
+    return manager;
+  }
+
+  /** 记录 registry.create 收到的 meta */
+  function captureCreate(registry: { create: { mockImplementation: (fn: unknown) => unknown } }) {
+    const created: Array<Record<string, unknown>> = [];
+    (registry.create as unknown as { mockImplementation: (fn: (o: { sessionId: string; meta?: Record<string, unknown> }) => Promise<unknown>) => void })
+      .mockImplementation(async (options) => {
+        created.push(options.meta ?? {});
+        return fakeHandle(options.sessionId);
+      });
+    return created;
+  }
+
+  const GROUP_REPLY = (msgId: string): ReplyTarget => ({ scope: 'group', targetId: GID, msgId });
+
+  it('群聊新建会话落在群专属目录，不是 env.home/workspace（C 盘）', async () => {
+    const { registry } = createRegistry(async ({ resumeSessionId }) => { throw notFound(resumeSessionId); });
+    const manager = createGroupManager(registry);
+    const created = captureCreate(registry);
+
+    await manager.getOrCreate('group', GID, PEER, GROUP_REPLY('m1'));
+
+    expect(created[0]?.cwd).toBe(join(env.home, 'groups', `group-${GID.slice(0, 8)}`));
+    expect(created[0]?.cwd).not.toBe(join(env.home, 'workspace'));
+  });
+
+  it('群名（access.groups.label）参与目录名', async () => {
+    const { registry } = createRegistry(async ({ resumeSessionId }) => { throw notFound(resumeSessionId); });
+    const manager = createGroupManager(registry, absentCtx(), { [GID]: { label: '测试群', users: {} } });
+    const created = captureCreate(registry);
+
+    await manager.getOrCreate('group', GID, PEER, GROUP_REPLY('m1'));
+
+    expect(created[0]?.cwd).toBe(join(env.home, 'groups', `测试群-${GID.slice(0, 8)}`));
+  });
+
+  it('群聊 /new 不继承旧 cwd（老会话在 C 盘时也能搬进群专属目录）', async () => {
+    new PrefsStore().setSessionId(GROUP_KEY, 'session-old');
+    const { registry } = createRegistry(async ({ resumeSessionId }) => {
+      if (resumeSessionId === 'session-old') return fakeHandle(resumeSessionId);
+      throw notFound(resumeSessionId);
+    });
+    const ctx = {
+      get: (name: string) =>
+        name === 'sessionPersistence'
+          ? { stat: async (id: string) => (id === 'session-old' ? { header: { cwd: join(env.home, 'workspace') } } : undefined) }
+          : undefined,
+      on: vi.fn(),
+    } as unknown as Context;
+    const manager = createGroupManager(registry, ctx);
+    const created = captureCreate(registry);
+
+    await manager.getOrCreate('group', GID, PEER, GROUP_REPLY('m1')); // 打开旧的（C 盘）
+    await manager.newSession('group', GID); // /new
+    await manager.getOrCreate('group', GID, PEER, GROUP_REPLY('m2'));
+
+    expect(created).toHaveLength(1);
+    expect(created[0]?.cwd).toBe(join(env.home, 'groups', `group-${GID.slice(0, 8)}`));
+  });
+});
+
+// ── /attach 换绑：只换绑，不杀旧会话（2026-11-29 用户口径） ──
+// 旧行为是 sessions.delete + agent.cancel + handle.dispose：切走后旧会话当场断掉、
+// 出站再也找不到它的记录，而心跳定时器不归那张表管、继续每 2 分钟推一条。
+describe('attach — 换绑不杀旧会话', () => {
+  function attachRegistry(ids: string[]) {
+    return {
+      get: vi.fn(() => undefined),
+      resume: vi.fn(async ({ resumeSessionId }: { resumeSessionId: string }) => {
+        if (!ids.includes(resumeSessionId)) throw notFound(resumeSessionId);
+        return fakeHandle(resumeSessionId);
+      }),
+      create: vi.fn(async (o: { sessionId: string }) => fakeHandle(o.sessionId)),
+    } as unknown as Pick<DshAgentRegistry, 'get' | 'resume' | 'create'>;
+  }
+
+  function heartbeatSpy() {
+    return {
+      snapshot: () => ({ active: 0, counts: {} }),
+      stop: vi.fn(),
+      degrade: vi.fn(),
+      restore: vi.fn(),
+    };
+  }
+
+  it('切到另一会话：旧记录留着、可反查、心跳降频而非停掉', async () => {
+    const oldId = 'session-old';
+    const newId = 'session-new';
+    const manager = createManagerWithCtx(attachRegistry([oldId, newId]), onDiskCtx(oldId, newId));
+    const hb = heartbeatSpy();
+    manager.heartbeat = hb;
+
+    expect((await manager.attach('c2c', PEER, oldId, PEER, REPLY)).ok).toBe(true);
+    const old = manager.getSessionRecord('c2c', PEER)!;
+    expect(old.sessionId).toBe(oldId);
+
+    expect((await manager.attach('c2c', PEER, newId, PEER, REPLY)).ok).toBe(true);
+
+    // 旧会话没被杀：回合继续跑、句柄没释放
+    expect(old.agent.cancel).not.toHaveBeenCalled();
+    expect(old.handle.dispose).not.toHaveBeenCalled();
+    // 出站投递要靠 findBySessionId 找到它（否则回复静默丢弃）
+    expect(manager.findBySessionId(oldId)).toBe(old);
+    expect(manager.isDetached(oldId)).toBe(true);
+    // 心跳降频，不是 stop
+    expect(hb.degrade).toHaveBeenCalledWith(oldId);
+    expect(hb.stop).not.toHaveBeenCalledWith(oldId);
+    // 新绑定就位，且它不是「另一会话」
+    expect(manager.getSessionRecord('c2c', PEER)?.sessionId).toBe(newId);
+    expect(manager.isDetached(newId)).toBe(false);
+  });
+
+  it('再 attach 回原会话：恢复常规心跳，标注撤掉', async () => {
+    const a = 'session-a';
+    const b = 'session-b';
+    const manager = createManagerWithCtx(attachRegistry([a, b]), onDiskCtx(a, b));
+    const hb = heartbeatSpy();
+    manager.heartbeat = hb;
+
+    await manager.attach('c2c', PEER, a, PEER, REPLY);
+    await manager.attach('c2c', PEER, b, PEER, REPLY);
+    expect(manager.isDetached(a)).toBe(true);
+
+    expect((await manager.attach('c2c', PEER, a, PEER, REPLY)).ok).toBe(true);
+    expect(manager.isDetached(a)).toBe(false);
+    expect(hb.restore).toHaveBeenCalledWith(a);
+    expect(manager.getSessionRecord('c2c', PEER)?.sessionId).toBe(a);
+  });
+
+  it('/new 仍是「换新会话」，旧会话照常被换下（不误当 attach）', async () => {
+    const a = 'session-a';
+    const registry = attachRegistry([a]);
+    const manager = createManagerWithCtx(registry, onDiskCtx(a));
+    const hb = heartbeatSpy();
+    manager.heartbeat = hb;
+    await manager.attach('c2c', PEER, a, PEER, REPLY);
+    const old = manager.getSessionRecord('c2c', PEER)!;
+
+    await manager.newSession('c2c', PEER);
+    // /new 的语义是「换一条会话」：旧记录照旧被取消并释放（与 attach 不同）
+    expect(old.agent.cancel).toHaveBeenCalled();
+    expect(manager.findBySessionId(a)).toBeUndefined();
+  });
+});
+
+describe('出口跟入口：armQqTurn / beginTurn（2026-11-30）', () => {
+  it('无票的回合不回推；QQ 来信买票后下一回合回推，票用完即作废', async () => {
+    const { registry } = createRegistry(async ({ resumeSessionId }) => fakeHandle(resumeSessionId));
+    const manager = createManager(registry);
+    const record = await manager.getOrCreate('c2c', PEER, PEER, REPLY, { allowCreate: true });
+
+    // 桌面里打的一句话：没有任何 QQ 入站，turn/start 时无票
+    expect(manager.beginTurn(record.sessionId)).toBe(false);
+    expect(record.echoToQQ).toBe(false);
+
+    // 手机上发一句：发票，但不动当前回合的归属（那一轮可能是桌面发起的还没跑完）
+    manager.armQqTurn(record.sessionId);
+    expect(record.qqTurnArmed).toBe(1);
+    expect(record.echoToQQ).toBe(false);
+
+    // 排到的那一轮开跑：消费掉票，回推
+    expect(manager.beginTurn(record.sessionId)).toBe(true);
+    expect(record.qqTurnArmed).toBe(0);
+
+    // 再下一轮又是桌面回合
+    expect(manager.beginTurn(record.sessionId)).toBe(false);
+
+    await manager.disposeAll();
+  });
+
+  it('连发两条 QQ 消息 = 两张票，两个回合各自回推', async () => {
+    const { registry } = createRegistry(async ({ resumeSessionId }) => fakeHandle(resumeSessionId));
+    const manager = createManager(registry);
+    const record = await manager.getOrCreate('c2c', PEER, PEER, REPLY, { allowCreate: true });
+
+    manager.armQqTurn(record.sessionId);
+    manager.armQqTurn(record.sessionId);
+    expect(manager.beginTurn(record.sessionId)).toBe(true);
+    expect(manager.beginTurn(record.sessionId)).toBe(true);
+    expect(manager.beginTurn(record.sessionId)).toBe(false);
+
+    await manager.disposeAll();
+  });
+
+  it('未托管的会话（找不到记录）按旧行为回推，不改行为', () => {
+    const { registry } = createRegistry(async ({ resumeSessionId }) => fakeHandle(resumeSessionId));
+    const manager = createManager(registry);
+
+    expect(manager.beginTurn('session-not-managed')).toBe(true);
+    expect(() => manager.armQqTurn('session-not-managed')).not.toThrow();
+  });
+
+  it('回合跑到一半才绑上 QQ：正在跑的那一轮钉成不回推，票留给下一轮', async () => {
+    const { registry } = createRegistry(async ({ resumeSessionId }) => fakeHandle(resumeSessionId));
+    const manager = createManager(registry);
+    const record = await manager.getOrCreate('c2c', PEER, PEER, REPLY, { allowCreate: true });
+
+    // 模拟「桌面回合正在跑」时 QQ 来信：记录上是没有归属的（那一轮的 turn/start 没收到）
+    record.echoToQQ = undefined;
+    (record.agent as unknown as { status: string }).status = 'running';
+
+    manager.armQqTurn(record.sessionId);
+    expect(record.echoToQQ).toBe(false); // 正在跑的那一轮不许被推到手机上
+    expect(record.qqTurnArmed).toBe(1);
+
+    // 那一轮结束后新回合开跑：票被消费，答案回推
+    (record.agent as unknown as { status: string }).status = 'idle';
+    expect(manager.beginTurn(record.sessionId)).toBe(true);
+
+    await manager.disposeAll();
+  });
+});
+
+describe('turnEchoOf：记录被回收后仍能判这一回合的出口（2026-11-30）', () => {
+  it('QQ 回合 → true；桌面回合 → false', async () => {
+    const { registry } = createRegistry(async ({ resumeSessionId }) => fakeHandle(resumeSessionId));
+    const manager = createManager(registry);
+    const record = await manager.getOrCreate('c2c', PEER, PEER, REPLY, { allowCreate: true });
+
+    manager.armQqTurn(record.sessionId);
+    manager.beginTurn(record.sessionId);
+    expect(manager.turnEchoOf(record.sessionId)).toBe(true);
+
+    manager.beginTurn(record.sessionId);
+    expect(manager.turnEchoOf(record.sessionId)).toBe(false);
+
+    await manager.disposeAll();
+  });
+
+  it('没有记录的桌面回合显式记 false（防止持久绑定把提问兜到手机上）', () => {
+    const { registry } = createRegistry(async ({ resumeSessionId }) => fakeHandle(resumeSessionId));
+    const manager = createManager(registry);
+
+    // 旧语义：未托管会话仍返回 true（出站没有目标，不会真的推）
+    expect(manager.beginTurn('session-orphan')).toBe(true);
+    // 但归属表必须是 false —— 提问/审批据此判「不是 QQ 回合」
+    expect(manager.turnEchoOf('session-orphan')).toBe(false);
+  });
+
+  it('记录被回收后仍读得到上一回合的归属（QQ 回合跑到一半被回收 → 提问仍发 QQ）', async () => {
+    const { registry } = createRegistry(async ({ resumeSessionId }) => fakeHandle(resumeSessionId));
+    const manager = createManager(registry);
+    const record = await manager.getOrCreate('c2c', PEER, PEER, REPLY, { allowCreate: true });
+
+    manager.armQqTurn(record.sessionId);
+    manager.beginTurn(record.sessionId);
+    expect(manager.turnEchoOf(record.sessionId)).toBe(true);
+
+    // 模拟 IdleEvictor 回收：它做的事就是 `sessions.delete(key)`（归属表不跟着删）
+    (manager as unknown as { sessions: Map<string, unknown> }).sessions.delete(record.sessionKey);
+    expect(manager.findBySessionId(record.sessionId)).toBeUndefined();
+    expect(manager.turnEchoOf(record.sessionId)).toBe(true);
   });
 });

@@ -106,6 +106,13 @@ export class ModelResolver {
   }
 
   /**
+   * 反查 sessionId → sessionKey（会话被回收后仍可定位原 QQ 会话）
+   */
+  findSessionKeyBySessionId(sessionId: string): string | undefined {
+    return this.prefs.findSessionKeyBySessionId(sessionId);
+  }
+
+  /**
    * 记录指定 sessionKey 的最新 sessionId（fork 后调用）并持久化
    */
   setSessionId(sessionKey: string, sessionId: string): void {

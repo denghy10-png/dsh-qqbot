@@ -129,6 +129,22 @@ export interface SessionRecord {
   senderId: string;
   lastActivity: number;
   agentPreset?: string;
+  /**
+   * 已到达但还没开跑的 QQ 入站消息数（inbound 每收一条 +1）。
+   *
+   * 2026-11-30：出站以前只看「这条会话有没有绑 QQ」，于是桌面里打的话，答案
+   * 也会被推到 QQ（用户 2026-11-30 反馈）。现在改成一回合一张票：QQ 来信时
+   * 发一张，`turn/start` 消费一张——消费到才算「这轮是 QQ 发起的」，才回推。
+   */
+  qqTurnArmed?: number;
+  /**
+   * 当前这一轮的输出是否该回推 QQ。`turn/start` 时由 `beginTurn` 决定：
+   * `true` 回推；`false` 说明本轮由桌面/终端发起，整轮静默（不推文本、工具结果、
+   * 交付文件、心跳，也不弹审批与提问）。
+   *
+   * `undefined` 表示还没经过任何 `turn/start`，按旧行为回推（保守）。
+   */
+  echoToQQ?: boolean;
 }
 
 /** 会话状态信息（/status 用） */

@@ -78,3 +78,22 @@ export function getCachedReplyIds(scope: ChatScope, targetId: string): CachedRep
   }
   return result;
 }
+
+/**
+ * 丢掉一个已被平台判废的被动回复 id。
+ *
+ * 依据（2026-11-29 实测）：一条 msg_id 的被动回复额度被本回合流式输出吃掉后，
+ * 平台回「回复消息失败，被动回复时间或者次数超过限制」，而本地 limiter 只按自己的
+ * 发送次数记账、不知道额度已耗尽，于是后续每次发送都还会挑中这条死 id、再失败一次。
+ * 发送层拿到这类错误时把该 id 从候选里剔除，下一次就能直接换到有效候选或主动推送。
+ */
+export function forgetCachedReplyId(scope: ChatScope, targetId: string, id: string | undefined): void {
+  if (!id) return;
+  const key = cacheKey(scope, targetId);
+  const list = cache.get(key);
+  if (!list) return;
+  const kept = list.filter((entry) => entry.target.id !== id);
+  if (kept.length === list.length) return;
+  if (kept.length === 0) cache.delete(key);
+  else cache.set(key, kept);
+}

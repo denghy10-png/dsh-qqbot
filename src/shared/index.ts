@@ -5,3 +5,9 @@ export { getProfileDir, resolveEnv, formatRelativeTime, buildUserAgent, PLUGIN_V
 export { getScopePeer } from './scope.ts';
 export { PLUGIN_HOME, resolveAgentCwd } from './dirs.ts';
 export { sendMarkdownChunked } from './send-helper.ts';
+export {
+  groupAccessOf,
+  resolveGroupPolicy,
+  type EffectiveGroupPolicy,
+  type GroupPolicyConfigSource,
+} from './group-policy.ts';

@@ -16,9 +16,10 @@ export function newCommand({ manager }: CommandDeps): CategorizedCommand {
     category: 'agent',
     scope: 'all',
     description: '开始新会话（清空上下文）',
-    handler: (cmdCtx) => {
+    handler: async (cmdCtx) => {
       const { scope, peerId } = getScopePeer(cmdCtx);
-      void manager.remove(scope, peerId);
+      // 继承当前会话的项目目录：/new 只换上下文，不换项目（否则会多出一条「未分类」）
+      await manager.newSession(scope, peerId);
       return '已开启新会话 ✓';
     },
   };
